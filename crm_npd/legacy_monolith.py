@@ -2407,6 +2407,7 @@ def render_page(title: str, body_html: str, active: str) -> str:
         {
             "label": "Comercial", "icon": "bi-briefcase",
             "items": [
+                {"label": "Atacar Clientes", "endpoint": "atacar_clientes", "icon": "bi-crosshair"},
                 {"label": "Oportunidades", "endpoint": "leads", "icon": "bi-lightning-charge"},
                 {"label": "Funil", "endpoint": "funil", "icon": "bi-kanban"},
                 {"label": "Clientes", "endpoint": "clientes", "icon": "bi-buildings"},
@@ -2451,6 +2452,7 @@ def render_page(title: str, body_html: str, active: str) -> str:
                 "label": "Minha rotina", "icon": "bi-person-workspace",
                 "items": [
                     {"label": "Minha Visão", "endpoint": "home", "icon": "bi-speedometer2"},
+                    {"label": "Atacar Clientes", "endpoint": "atacar_clientes", "icon": "bi-crosshair"},
                     {"label": "Oportunidades", "endpoint": "leads", "icon": "bi-lightning-charge"},
                     {"label": "Funil", "endpoint": "funil", "icon": "bi-kanban"},
                     {"label": "Tarefas", "endpoint": "tarefas", "icon": "bi-check2-square"},
@@ -16155,6 +16157,544 @@ def vendedor_pedidos_excel(vendor_id: int):
             "rows": rows,
         }],
     )
+
+
+def _atacar_clientes_filtros_request() -> dict:
+    """Lê os filtros adicionais da tela Atacar Clientes no mesmo padrão do Desempenho."""
+    filtros = {}
+    for key in ("equipe", "vendedor", "grupo", "formato", "papel", "uf", "cidade"):
+        values = [v.strip() for v in request.args.getlist(key) if v.strip()]
+        if key in ("equipe", "uf"):
+            values = [v.upper() for v in values]
+        if key == "equipe":
+            values = [v for v in values if v in ("INTERNO", "EXTERNO", "SITE")]
+        filtros[key] = list(dict.fromkeys(values))
+    return filtros
+
+
+def _atacar_clientes_carregar(user):
+    """Carrega dados e filtros da tela Atacar Clientes (compartilhado entre tela e Excel)."""
+    from crm_npd.services.atacar_clientes import listar_clientes_para_atacar
+
+    is_manager = bool(user and user["role"] in ("admin", "gestor"))
+    q = (request.args.get("q") or "").strip()
+    status_filtro = (request.args.get("status") or "").strip().lower()
+    vendor_param = (request.args.get("vendor_id") or "").strip()
+    filtros = _atacar_clientes_filtros_request()
+
+    with conectar() as conn:
+        _ensure_customers_geo_cols(conn)
+        target_vendor_id: Optional[int] = None
+        escopo_label = "Todos (exceto Site)"
+
+        if vendor_param.isdigit():
+            target_vendor_id = int(vendor_param)
+            vr = conn.execute("SELECT nome FROM vendors WHERE id = ? LIMIT 1", (target_vendor_id,)).fetchone()
+            escopo_label = (vr["nome"] if vr and vr["nome"] else f"Vendedor #{target_vendor_id}")
+        elif filtros.get("vendedor"):
+            escopo_label = ", ".join(filtros["vendedor"])
+        elif filtros.get("equipe"):
+            escopo_label = "Equipe: " + ", ".join(filtros["equipe"])
+
+        last_vendor_map = build_last_vendor_map(conn)
+        dados = listar_clientes_para_atacar(
+            conn,
+            vendor_id=target_vendor_id,
+            hoje=date.today(),
+            q=q,
+            status_filtro=status_filtro,
+            filtros=filtros,
+            exclude_site_when_all=(target_vendor_id is None),
+            last_vendor_map=last_vendor_map,
+        )
+
+    filtros_ativos = _desempenho_filtros_ativos(filtros)
+    return {
+        "is_manager": is_manager,
+        "q": q,
+        "status_filtro": status_filtro,
+        "vendor_param": vendor_param,
+        "filtros": filtros,
+        "filtros_ativos": filtros_ativos,
+        "escopo_label": escopo_label,
+        "dados": dados,
+    }
+
+
+@app.route("/atacar-clientes/exportar.xlsx")
+@login_required
+def atacar_clientes_exportar_excel():
+    """Exporta as tabelas de 6 a 12 meses e 12+ meses com todos os filtros ativos."""
+    from crm_npd.services.atacar_clientes import EXCEL_HEADERS_ATACAR, linhas_excel_atacar_clientes
+    from crm_npd.services.relatorios import _xlsx_response
+
+    user = get_current_user()
+    ctx = _atacar_clientes_carregar(user)
+    if ctx is None:
+        flash("Seu usuário não está vinculado a um vendedor ativo.", "warning")
+        return redirect(url_for("home"))
+
+    dados = ctx["dados"]
+    resumo = dados["resumo"]
+    tabela_6m = dados["tabela_6m"]
+    tabela_12m = dados["tabela_12m"]
+
+    status_labels = {
+        "atingido": "No ponto / Passou do ciclo",
+        "proximo": "Próximo (até 30d)",
+        "no_prazo": "Ainda dentro do intervalo",
+        "compra_unica": "1ª compra",
+    }
+    partes_filtro = []
+    if ctx["q"]:
+        partes_filtro.append(f"Busca: {ctx['q']}")
+    if ctx["status_filtro"]:
+        partes_filtro.append(f"Ciclo: {status_labels.get(ctx['status_filtro'], ctx['status_filtro'])}")
+    partes_filtro.extend(ctx["filtros_ativos"])
+    filtros_label = ", ".join(partes_filtro) or "Todos"
+
+    linhas_6m = linhas_excel_atacar_clientes(tabela_6m)
+    linhas_12m = linhas_excel_atacar_clientes(tabela_12m)
+
+    metadata = [
+        ("Relatório", "Atacar Clientes"),
+        ("Carteira", ctx["escopo_label"]),
+        ("Filtros", filtros_label),
+        ("Clientes 6 a 12 meses", resumo["total_6m"]),
+        ("No ponto (6 a 12m)", resumo["atingidos_6m"]),
+        ("Clientes 12+ meses", resumo["total_12m"]),
+        ("No ponto (12+ meses)", resumo["atingidos_12m"]),
+        ("Total no ponto de recompra", resumo["total_atingidos"]),
+        ("Valor soma últimas compras", resumo["potencial_total"]),
+        ("Gerado em", datetime.now().strftime("%d/%m/%Y %H:%M")),
+    ]
+    sheets = [
+        {
+            "name": "6 a 12 meses",
+            "title": f"Sem comprar há 6 meses (180 a 364 dias) · {len(tabela_6m)} clientes · {len(linhas_6m)} itens",
+            "headers": EXCEL_HEADERS_ATACAR,
+            "rows": linhas_6m,
+        },
+        {
+            "name": "12+ meses",
+            "title": f"Sem comprar há 12+ meses (365+ dias) · {len(tabela_12m)} clientes · {len(linhas_12m)} itens",
+            "headers": EXCEL_HEADERS_ATACAR,
+            "rows": linhas_12m,
+        },
+    ]
+    return _xlsx_response(
+        f"atacar_clientes_{date.today().strftime('%Y%m%d')}",
+        "CRM NPD · Atacar Clientes",
+        metadata,
+        sheets,
+    )
+
+
+@app.route("/atacar-clientes")
+@login_required
+def atacar_clientes():
+    user = get_current_user()
+    ctx = _atacar_clientes_carregar(user)
+    if ctx is None:
+        flash("Seu usuário não está vinculado a um vendedor ativo.", "warning")
+        return redirect(url_for("home"))
+
+    is_manager = ctx["is_manager"]
+    q = ctx["q"]
+    status_filtro = ctx["status_filtro"]
+    filtros = ctx["filtros"]
+    filtros_ativos = ctx["filtros_ativos"]
+    dados = ctx["dados"]
+
+    ver_todos_6m = (request.args.get("todos_6m") or "").strip() in ("1", "true", "sim", "s")
+    ver_todos_12m = (request.args.get("todos_12m") or "").strip() in ("1", "true", "sim", "s")
+    limite_padrao = 100
+
+    def _fmt_qtd_clean(val: float) -> str:
+        try:
+            n = float(val or 0.0)
+            if abs(n - round(n)) < 1e-4:
+                return f"{int(round(n)):,}".replace(",", ".")
+            return f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        except Exception:
+            return str(val)
+
+    def _fmt_unit_brl(val: float) -> str:
+        try:
+            n = float(val or 0.0)
+            return "R$ " + f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        except Exception:
+            return "R$ 0,00"
+
+    tabela_6m_full = dados["tabela_6m"]
+    tabela_12m_full = dados["tabela_12m"]
+    tabela_6m = tabela_6m_full if ver_todos_6m else tabela_6m_full[:limite_padrao]
+    tabela_12m = tabela_12m_full if ver_todos_12m else tabela_12m_full[:limite_padrao]
+    resumo = dados["resumo"]
+    opcoes = dados["opcoes"]
+
+    export_excel_url = url_for(
+        "atacar_clientes_exportar_excel", **request.args.to_dict(flat=False)
+    )
+
+    def _url_ver_todos(chave_flag: str, ancora: str) -> str:
+        params = request.args.to_dict(flat=False)
+        params[chave_flag] = ["1"]
+        return url_for("atacar_clientes", **params) + f"#{ancora}"
+
+    url_todos_6m = _url_ver_todos("todos_6m", "tabela-6m")
+    url_todos_12m = _url_ver_todos("todos_12m", "tabela-12m")
+
+    body = render_template_string(
+        r"""
+    <style>
+      .atk-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:18px}
+      @media(max-width:991px){.atk-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+      @media(max-width:575px){.atk-kpi-grid{grid-template-columns:1fr}}
+      .atk-kpi{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:15px 18px;box-shadow:0 4px 14px rgba(15,23,42,.04)}
+      .atk-kpi-label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#64748b}
+      .atk-kpi-val{font-size:24px;font-weight:800;color:#0f172a;line-height:1.15;margin-top:4px}
+      .atk-kpi-sub{font-size:12px;color:#64748b;margin-top:4px}
+      .atk-section{background:#fff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 6px 20px rgba(15,23,42,.04);overflow:hidden;margin-bottom:22px}
+      .atk-section-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:16px 20px;border-bottom:1px solid #eef2f7;background:#fafcff}
+      .atk-section-title{font-size:16px;font-weight:800;color:#0f172a;margin:0;display:flex;align-items:center;gap:8px}
+      .atk-section-sub{font-size:12.5px;color:#64748b;margin-top:2px}
+      .atk-count{font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:#eef2ff;color:#1d4ed8}
+      .atk-count--12m{background:#fef2f2;color:#b91c1c}
+      .atk-table{width:100%;border-collapse:separate;border-spacing:0;margin:0}
+      .atk-table thead th{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#64748b;background:#f8fafc;border-bottom:1px solid #e2e8f0;padding:11px 16px;white-space:nowrap}
+      .atk-table tbody td{padding:14px 16px;border-bottom:1px solid #f1f5f9;vertical-align:top}
+      .atk-table tbody tr:last-child td{border-bottom:0}
+      .atk-table tbody tr:hover{background:#f8fbff}
+      .atk-cli-name{font-weight:700;color:#0f172a;text-decoration:none;font-size:13.5px;line-height:1.3}
+      .atk-cli-name:hover{color:#2563eb;text-decoration:underline}
+      .atk-meta{font-size:12px;color:#64748b;margin-top:3px;line-height:1.35}
+      .atk-days{font-size:15px;font-weight:800;color:#0f172a;line-height:1.2}
+      .atk-pill{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:700;padding:3px 9px;border-radius:999px;margin-top:5px;white-space:nowrap}
+      .atk-pill--atingido{background:#fef2f2;color:#dc2626;border:1px solid #fecaca}
+      .atk-pill--proximo{background:#fffbeb;color:#b45309;border:1px solid #fde68a}
+      .atk-pill--no_prazo{background:#f1f5f9;color:#475569;border:1px solid #e2e8f0}
+      .atk-pill--compra_unica{background:#f8fafc;color:#64748b;border:1px solid #e2e8f0}
+      .atk-pill--prog{background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;font-size:11px;padding:2px 7px;margin-top:4px}
+      .atk-items-list{display:flex;flex-direction:column;gap:6px;min-width:290px}
+      .atk-item-row{padding:6px 10px;border-radius:9px;background:#f8fafc;border:1px solid #eef2f7}
+      .atk-item-name{font-size:12.5px;font-weight:600;color:#1e293b;line-height:1.3}
+      .atk-item-nums{display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:#475569;margin-top:3px}
+      .atk-item-nums strong{color:#0f172a;font-weight:700}
+      .atk-more-btn{align-self:flex-start;border:0;background:transparent;color:#2563eb;font-size:12px;font-weight:600;padding:2px 0;cursor:pointer}
+      .atk-more-btn:hover{text-decoration:underline}
+      .atk-empty{padding:36px 20px;text-align:center;color:#64748b}
+      .atk-jump{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:12.5px;font-weight:700;text-decoration:none;border:1px solid #dbe4f0;background:#fff;color:#334155}
+      .atk-jump:hover{background:#f1f5f9;color:#0f172a}
+    </style>
+
+    <div class="d-flex justify-content-between align-items-start flex-wrap gap-3 mb-3">
+      <div>
+        <div class="h3 mb-1 fw-bold">Atacar Clientes</div>
+        <div class="muted small">
+          Rotina semanal de recompra · clientes sem comprar há 6 meses e há 12+ meses, ordenados pela prioridade do ciclo entre último e penúltimo pedido.
+        </div>
+      </div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <a class="btn btn-sm btn-success fw-bold" href="{{ export_excel_url }}">
+          <i class="bi bi-file-earmark-excel me-1"></i>Exportar Excel
+        </a>
+        <a href="#tabela-6m" class="atk-jump"><i class="bi bi-clock-history text-primary"></i> 6 meses ({{ resumo.total_6m }})</a>
+        <a href="#tabela-12m" class="atk-jump"><i class="bi bi-exclamation-circle text-danger"></i> 12+ meses ({{ resumo.total_12m }})</a>
+      </div>
+    </div>
+
+    <div class="atk-kpi-grid">
+      <div class="atk-kpi">
+        <div class="atk-kpi-label">Sem comprar há 6 meses</div>
+        <div class="atk-kpi-val">{{ resumo.total_6m }}</div>
+        <div class="atk-kpi-sub">{{ resumo.atingidos_6m }} já no ponto de recompra</div>
+      </div>
+      <div class="atk-kpi">
+        <div class="atk-kpi-label">Sem comprar há 12+ meses</div>
+        <div class="atk-kpi-val">{{ resumo.total_12m }}</div>
+        <div class="atk-kpi-sub">{{ resumo.atingidos_12m }} já no ponto de recompra</div>
+      </div>
+      <div class="atk-kpi">
+        <div class="atk-kpi-label">No ponto de recompra</div>
+        <div class="atk-kpi-val text-danger">{{ resumo.total_atingidos }}</div>
+        <div class="atk-kpi-sub">Já atingiram ou passaram do intervalo</div>
+      </div>
+      <div class="atk-kpi">
+        <div class="atk-kpi-label">Soma das últimas compras</div>
+        <div class="atk-kpi-val">{{ format_brl(resumo.potencial_total) }}</div>
+        <div class="atk-kpi-sub">Referência do último pedido listado</div>
+      </div>
+    </div>
+
+    <form method="get" class="mb-4" id="atacarClientesFiltro">
+      <div class="cardx p-3 mb-3">
+        <div class="row g-2 align-items-end">
+          <div class="col-12 col-md-6">
+            <label class="form-label small text-uppercase muted fw-bold mb-1">Buscar</label>
+            <input type="text" name="q" class="form-control" value="{{ q }}" placeholder="Cliente, produto, medida, cidade ou pedido...">
+          </div>
+          <div class="col-12 col-md-3">
+            <label class="form-label small text-uppercase muted fw-bold mb-1">Ciclo de recompra</label>
+            <select name="status" class="form-select" onchange="this.form.submit()">
+              <option value="">Todos os status</option>
+              <option value="atingido" {% if status_filtro == 'atingido' %}selected{% endif %}>No ponto / Passou do ciclo</option>
+              <option value="proximo" {% if status_filtro == 'proximo' %}selected{% endif %}>Próximo (faltam até 30d)</option>
+              <option value="no_prazo" {% if status_filtro == 'no_prazo' %}selected{% endif %}>Ainda dentro do intervalo</option>
+              <option value="compra_unica" {% if status_filtro == 'compra_unica' %}selected{% endif %}>1ª compra (sem ciclo anterior)</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-3 d-flex gap-2">
+            <button type="submit" class="btn btn-primary w-100"><i class="bi bi-check2 me-1"></i>Aplicar</button>
+            <a href="{{ url_for('atacar_clientes') }}" class="btn btn-light border" title="Limpar filtros"><i class="bi bi-x-lg"></i></a>
+          </div>
+        </div>
+      </div>
+
+      <div class="desemp-extra-filter cardx">
+        <div class="desemp-extra-filter-bar">
+          <div class="d-flex align-items-center gap-2 flex-wrap min-w-0">
+            <i class="bi bi-funnel text-primary"></i>
+            <span class="fw-bold">Filtros adicionais</span>
+            {% if filtros_ativos %}
+              <span class="desemp-filter-count">{{ filtros_ativos|length }} ativo{{ 's' if filtros_ativos|length != 1 else '' }}</span>
+              {% for t in filtros_ativos[:4] %}<span class="chip">{{ t }}</span>{% endfor %}
+              {% if filtros_ativos|length > 4 %}<span class="chip">+{{ filtros_ativos|length - 4 }}</span>{% endif %}
+            {% else %}
+              <span class="small text-muted">Equipe, vendedor, produto, formato, papel, UF e cidade</span>
+            {% endif %}
+          </div>
+          <button class="btn btn-sm btn-outline-primary" type="button" data-bs-toggle="collapse" data-bs-target="#atacarFiltrosExtra" aria-expanded="{{ 'true' if filtros_ativos else 'false' }}">
+            <i class="bi bi-sliders me-1"></i><span class="atacar-filter-toggle-label">{{ 'Ocultar' if filtros_ativos else 'Mostrar' }}</span>
+          </button>
+        </div>
+        <div class="collapse {% if filtros_ativos %}show{% endif %}" id="atacarFiltrosExtra">
+          <div class="desemp-extra-filter-body">
+            <div class="row g-3">
+              <div class="col-12 col-md-6 col-xl-3">
+                <label class="form-label fw-bold small mb-1">Equipe</label>
+                <select class="form-select desempenho-multi" name="equipe" multiple aria-label="Equipe">
+                  <option value="INTERNO" {% if 'INTERNO' in filtros.equipe %}selected{% endif %}>Interna</option>
+                  <option value="EXTERNO" {% if 'EXTERNO' in filtros.equipe %}selected{% endif %}>Externa</option>
+                  <option value="SITE" {% if 'SITE' in filtros.equipe %}selected{% endif %}>Site</option>
+                </select>
+              </div>
+              <div class="col-12 col-md-6 col-xl-3">
+                <label class="form-label fw-bold small mb-1">Vendedor</label>
+                <select class="form-select desempenho-multi" name="vendedor" multiple aria-label="Vendedor">
+                  {% for value in opcoes.vendedores %}<option value="{{ value }}" {% if value in filtros.vendedor %}selected{% endif %}>{{ value }}</option>{% endfor %}
+                  {% for value in filtros.vendedor if value not in opcoes.vendedores %}<option value="{{ value }}" selected>{{ value }}</option>{% endfor %}
+                </select>
+              </div>
+              {% for key, label, options in [('grupo', 'Grupo de produto', opcoes.grupos), ('formato', 'Formato', opcoes.formatos), ('papel', 'Tipo de papel', opcoes.papeis), ('uf', 'Estado', opcoes.ufs), ('cidade', 'Cidade', opcoes.cidades)] %}
+              <div class="col-12 col-md-6 col-xl-3">
+                <label class="form-label fw-bold small mb-1">{{ label }}</label>
+                <select class="form-select desempenho-multi" name="{{ key }}" multiple aria-label="{{ label }}">
+                  {% for value in options %}<option value="{{ value }}" {% if value in filtros[key] %}selected{% endif %}>{{ value }}</option>{% endfor %}
+                  {% for value in filtros[key] if value not in options %}<option value="{{ value }}" selected>{{ value }}</option>{% endfor %}
+                </select>
+              </div>
+              {% endfor %}
+              <div class="col-12 col-md-6 col-xl-3 d-flex align-items-end gap-2">
+                <button type="submit" class="btn btn-primary flex-grow-1"><i class="bi bi-check2 me-1"></i>Aplicar</button>
+                <a class="btn btn-light border" href="{{ url_for('atacar_clientes', q=q or None, status=status_filtro or None) }}" title="Limpar filtros adicionais"><i class="bi bi-x-lg"></i></a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </form>
+    <script>
+      (function(){
+        var el = document.getElementById('atacarFiltrosExtra');
+        var label = document.querySelector('.atacar-filter-toggle-label');
+        if(!el || !label) return;
+        el.addEventListener('show.bs.collapse', function(){ label.textContent = 'Ocultar'; });
+        el.addEventListener('hide.bs.collapse', function(){ label.textContent = 'Mostrar'; });
+      })();
+    </script>
+
+    {% macro render_tabela_atacar(sec_id, titulo, subtitulo, lista, total_lista, url_todos, count_cls) %}
+    <section class="atk-section" id="{{ sec_id }}">
+      <div class="atk-section-head">
+        <div>
+          <h2 class="atk-section-title">
+            {{ titulo }}
+            <span class="atk-count {{ count_cls }}">{{ total_lista }} cliente{{ 's' if total_lista != 1 else '' }}</span>
+          </h2>
+          <div class="atk-section-sub">{{ subtitulo }}</div>
+        </div>
+      </div>
+
+      {% if lista %}
+      <div class="table-responsive">
+        <table class="atk-table">
+          <thead>
+            <tr>
+              <th style="min-width:210px">Cliente</th>
+              <th style="min-width:190px">Sem comprar / Recompra</th>
+              <th style="min-width:165px">Última compra</th>
+              <th style="min-width:310px">Itens da última compra</th>
+              <th class="text-end" style="width:90px">Ação</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for c in lista %}
+            {% set row_uid = sec_id ~ '-' ~ loop.index %}
+            <tr>
+              <td>
+                <a class="atk-cli-name" href="{{ url_for('cliente_360', cliente_id=c.cliente_id) }}">{{ c.cliente_nome }}</a>
+                <div class="atk-meta">
+                  {% if c.cliente_codigo %}Cód. {{ c.cliente_codigo }}{% endif %}
+                  {% if c.cidade or c.uf %}
+                    {% if c.cliente_codigo %} · {% endif %}{{ c.cidade }}{% if c.cidade and c.uf %}/{{ c.uf }}{% elif c.uf %}{{ c.uf }}{% endif %}
+                  {% endif %}
+                </div>
+                <div class="atk-meta">
+                  <span>{{ c.total_compras_distintas }} compra{{ 's' if c.total_compras_distintas != 1 else '' }} no histórico</span>
+                  {% if c.vendor_nome %}
+                    · <span class="text-primary fw-semibold">{{ c.vendor_nome }}</span>
+                  {% endif %}
+                </div>
+              </td>
+              <td>
+                <div class="atk-days">{{ c.dias_sem_comprar }} dias</div>
+                <div>
+                  <span class="atk-pill atk-pill--{{ c.recompra_status }}">
+                    {% if c.recompra_status == 'atingido' %}<i class="bi bi-fire"></i>
+                    {% elif c.recompra_status == 'proximo' %}<i class="bi bi-clock"></i>
+                    {% elif c.recompra_status == 'no_prazo' %}<i class="bi bi-hourglass-split"></i>
+                    {% else %}<i class="bi bi-dot"></i>{% endif %}
+                    {{ c.recompra_label }}
+                  </span>
+                </div>
+                <div class="atk-meta mt-1">
+                  {% if c.intervalo_dias is not none %}
+                    Ciclo: <strong>{{ c.intervalo_dias }}d</strong> · Penúlt.: {{ c.penultima_data.strftime('%d/%m/%Y') }}
+                  {% else %}
+                    Sem compra anterior registrada
+                  {% endif %}
+                </div>
+              </td>
+              <td>
+                <div class="fw-bold text-dark">{{ c.ultima_data.strftime('%d/%m/%Y') }}</div>
+                <div class="fw-bold text-primary mt-1">{{ format_brl(c.valor_ultima_compra) }}</div>
+                <div class="atk-meta">
+                  {% if c.pedido_programado %}
+                    <span class="atk-pill atk-pill--prog" title="Pedidos no mesmo dia: {{ c.numeros_pedidos|join(', ') }}">
+                      <i class="bi bi-calendar2-week"></i> {{ c.qtd_pedidos_mesmo_dia }} peds no dia
+                    </span>
+                    {% if c.ultima_entrega_programada %}
+                    <div class="mt-1">Últ. entrega: {{ c.ultima_entrega_programada.strftime('%d/%m/%Y') }}</div>
+                    {% endif %}
+                  {% elif c.numeros_pedidos %}
+                    Ped. {{ c.numeros_pedidos[0] }}
+                  {% endif %}
+                </div>
+              </td>
+              <td>
+                <div class="atk-items-list">
+                  {% for it in c.itens[:3] %}
+                  <div class="atk-item-row">
+                    <div class="atk-item-name">{{ it.produto }}</div>
+                    <div class="atk-item-nums">
+                      <span>Qtd: <strong>{{ fmt_qtd(it.quantidade) }}</strong></span>
+                      <span>Unit.: <strong>{{ fmt_unit(it.valor_unitario) }}</strong></span>
+                      <span>Total: <strong>{{ format_brl(it.valor_total) }}</strong></span>
+                      {% if it.qtd_pedidos_item > 1 %}
+                      <span class="text-primary">({{ it.qtd_pedidos_item }} entregas)</span>
+                      {% endif %}
+                    </div>
+                  </div>
+                  {% endfor %}
+                  {% if c.itens|length > 3 %}
+                  <div class="collapse" id="itens-{{ row_uid }}">
+                    <div class="d-flex flex-column gap-2 mt-1">
+                      {% for it in c.itens[3:] %}
+                      <div class="atk-item-row">
+                        <div class="atk-item-name">{{ it.produto }}</div>
+                        <div class="atk-item-nums">
+                          <span>Qtd: <strong>{{ fmt_qtd(it.quantidade) }}</strong></span>
+                          <span>Unit.: <strong>{{ fmt_unit(it.valor_unitario) }}</strong></span>
+                          <span>Total: <strong>{{ format_brl(it.valor_total) }}</strong></span>
+                          {% if it.qtd_pedidos_item > 1 %}
+                          <span class="text-primary">({{ it.qtd_pedidos_item }} entregas)</span>
+                          {% endif %}
+                        </div>
+                      </div>
+                      {% endfor %}
+                    </div>
+                  </div>
+                  <button class="atk-more-btn" type="button" data-bs-toggle="collapse" data-bs-target="#itens-{{ row_uid }}" aria-expanded="false">
+                    + Ver mais {{ c.itens|length - 3 }} ite{{ 'ns' if (c.itens|length - 3) != 1 else 'm' }}
+                  </button>
+                  {% endif %}
+                </div>
+              </td>
+              <td class="text-end">
+                <a class="btn btn-sm btn-outline-primary" href="{{ url_for('cliente_360', cliente_id=c.cliente_id) }}">
+                  Perfil
+                </a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if total_lista > lista|length %}
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 px-3 py-2 border-top bg-light">
+        <span class="small text-muted">Exibindo os {{ lista|length }} clientes mais prioritários de {{ total_lista }}.</span>
+        <a href="{{ url_todos }}" class="btn btn-sm btn-outline-primary">
+          Mostrar todos os {{ total_lista }} clientes
+        </a>
+      </div>
+      {% endif %}
+      {% else %}
+      <div class="atk-empty">
+        <i class="bi bi-check-circle fs-4 d-block mb-1 text-success"></i>
+        Nenhum cliente encontrado nesta faixa com os filtros atuais.
+      </div>
+      {% endif %}
+    </section>
+    {% endmacro %}
+
+    {{ render_tabela_atacar(
+        'tabela-6m',
+        'Clientes sem comprar há 6 meses',
+        'Última compra entre 6 e 12 meses atrás (180 a 364 dias) · prioridade para quem já atingiu o ciclo de recompra.',
+        tabela_6m,
+        resumo.total_6m,
+        url_todos_6m,
+        ''
+    ) }}
+
+    {{ render_tabela_atacar(
+        'tabela-12m',
+        'Clientes sem comprar há 12 meses',
+        'Última compra há 12 meses ou mais (365+ dias) · prioridade para quem já atingiu o ciclo de recompra.',
+        tabela_12m,
+        resumo.total_12m,
+        url_todos_12m,
+        'atk-count--12m'
+    ) }}
+        """,
+        tabela_6m=tabela_6m,
+        tabela_12m=tabela_12m,
+        resumo=resumo,
+        url_todos_6m=url_todos_6m,
+        url_todos_12m=url_todos_12m,
+        q=q,
+        status_filtro=status_filtro,
+        filtros=filtros,
+        filtros_ativos=filtros_ativos,
+        opcoes=opcoes,
+        export_excel_url=export_excel_url,
+        is_manager=is_manager,
+        format_brl=format_brl,
+        fmt_qtd=_fmt_qtd_clean,
+        fmt_unit=_fmt_unit_brl,
+    )
+    return render_page("Atacar Clientes", body, "atacar_clientes")
 
 
 # -----------------------------
