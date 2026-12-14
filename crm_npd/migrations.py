@@ -46,6 +46,9 @@ def apply_safe_migrations(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "orders", "produto_ref TEXT")
     ensure_column(conn, "orders", "observacao_ref TEXT")
     ensure_column(conn, "orders", "origem_ref TEXT")
+    ensure_column(conn, "orders", "forma_pagamento TEXT")
+    ensure_column(conn, "orders", "condicao_pagamento TEXT")
+    ensure_column(conn, "orders", "comprador_ref TEXT")
     ensure_column(conn, "invoices", "origem_ref TEXT")
 
     # Campos do relatório 104 usados na visão detalhada do orçamento.
@@ -76,6 +79,13 @@ def apply_safe_migrations(conn: sqlite3.Connection) -> None:
 
     ensure_column(conn, "customers", "bloqueado INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "customers", "ativo_sisplan INTEGER NOT NULL DEFAULT 1")
+    ensure_column(conn, "customers", "cnpj TEXT")
+    ensure_column(conn, "customers", "ie TEXT")
+    ensure_column(conn, "customers", "razao_social TEXT")
+    ensure_column(conn, "customers", "endereco TEXT")
+    ensure_column(conn, "customers", "telefone TEXT")
+    ensure_column(conn, "customers", "email TEXT")
+    ensure_column(conn, "customers", "contato TEXT")
 
     _safe_index(conn, "CREATE INDEX IF NOT EXISTS idx_tasks_vendor_status ON tasks(vendor_id, status)")
     _safe_index(conn, "CREATE INDEX IF NOT EXISTS idx_tasks_cliente_id ON tasks(cliente_id)")
@@ -443,5 +453,10 @@ def aplicar_migracoes(conn: sqlite3.Connection) -> list[int]:
         apply_safe_migrations(conn)
         _carimbar(conn, 8, "adicionar_status_entidade_customers")
         aplicadas.append(8)
+        conn.commit()
+    if not _aplicada(conn, 9):
+        apply_safe_migrations(conn)
+        _carimbar(conn, 9, "adicionar_dados_cadastrais_e_pagamento")
+        aplicadas.append(9)
         conn.commit()
     return aplicadas

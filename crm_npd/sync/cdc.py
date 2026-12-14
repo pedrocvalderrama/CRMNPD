@@ -434,15 +434,17 @@ def loop_cdc(*, uma_vez: bool = False) -> None:
                     logger.exception("cdc.status_entidades falhou")
             elif ciclos_cont == 1:
                 try:
-                    from crm_npd.legacy_monolith import conectar, get_setting
-                    from crm_npd.sync.etl import sincronizar_status_entidades
+                    from crm_npd.legacy_monolith import conectar, get_setting, now_iso, set_setting
+                    from crm_npd.sync.etl import sincronizar_pagamentos_pedidos, sincronizar_status_entidades
 
                     with conectar() as sqlite_conn:
-                        if not (get_setting(sqlite_conn, "sisplan_entidades_status_synced_at", "") or "").strip():
+                        if not (get_setting(sqlite_conn, "sisplan_perfil_cliente_synced_at", "") or "").strip():
                             sincronizar_status_entidades(sqlite_conn, fb_conn=fb_conn)
+                            sincronizar_pagamentos_pedidos(sqlite_conn, fb_conn=fb_conn)
+                            set_setting(sqlite_conn, "sisplan_perfil_cliente_synced_at", now_iso())
                             sqlite_conn.commit()
                 except Exception:
-                    logger.exception("cdc.status_entidades inicial falhou")
+                    logger.exception("cdc.perfil_cliente inicial falhou")
 
             if uma_vez:
                 return

@@ -23,6 +23,7 @@ from crm_npd.repositories.firebird.conexao import (
     executar_select_dicts,
 )
 from crm_npd.repositories.firebird.consultas import (
+    CRM_ENTIDADES_CONTATOS,
     CRM_ENTIDADES_STATUS,
     CRM_FATURAMENTO,
     CRM_FATURAMENTO_DEMO,
@@ -30,6 +31,7 @@ from crm_npd.repositories.firebird.consultas import (
     CRM_LIQUIDEZ,
     CRM_ORCAMENTOS,
     CRM_PEDIDOS,
+    CRM_PEDIDOS_PAGAMENTO,
     anexar_and,
     in_trim,
 )
@@ -98,6 +100,8 @@ def sincronizar_crm(conn: sqlite3.Connection) -> dict[str, int]:
 
     try:
         sincronizar_status_entidades(conn)
+        sincronizar_pagamentos_pedidos(conn)
+        m.set_setting(conn, "sisplan_perfil_cliente_synced_at", m.now_iso())
         conn.commit()
     except Exception:
         logger.exception("sync.status_entidades falhou (fatos ja gravados)")
@@ -430,6 +434,9 @@ def _gravar_pedidos(conn, m, rows: list[dict], agora: str, cache: dict, origem_r
         produto_codigo = _txt(row.get("CODIGO"))
         produto_ref = _txt(row.get("PRODUTO_REF")) or _txt(row.get("DESCRICAO"))
         observacao = _txt(row.get("OBS"))
+        forma_pagamento = _txt(row.get("FORMA_PAGAMENTO"))
+        condicao_pagamento = _txt(row.get("CONDICAO_PAGAMENTO"))
+        comprador_ref = _txt(row.get("COMPRADOR"))
         inserts.append((
             None, pedido, data_emissao, cliente_id, vendor_id, valor_item, qtde, None, agora,
             medida or None, fantasia or None, vendor_nome or None, dedupe,
@@ -437,6 +444,7 @@ def _gravar_pedidos(conn, m, rows: list[dict], agora: str, cache: dict, origem_r
             situacao or None, motivo or None, desc_motivo or None, cancelado,
             entrega, produto_codigo or None, produto_ref or None, observacao or None,
             cidade or None, uf or None, origem_ref,
+            forma_pagamento or None, condicao_pagamento or None, comprador_ref or None,
         ))
     if inserts:
         try:
@@ -447,6 +455,12 @@ def _gravar_pedidos(conn, m, rows: list[dict], agora: str, cache: dict, origem_r
                 conn.execute("ALTER TABLE orders ADD COLUMN uf TEXT")
             if "origem_ref" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN origem_ref TEXT")
+            if "forma_pagamento" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN forma_pagamento TEXT")
+            if "condicao_pagamento" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN condicao_pagamento TEXT")
+            if "comprador_ref" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN comprador_ref TEXT")
         except Exception:
             pass
         conn.executemany(
@@ -458,8 +472,9 @@ def _gravar_pedidos(conn, m, rows: list[dict], agora: str, cache: dict, origem_r
                 condicao_entrega, is_jit, grupo_ref, tipo_item_ref, papel_ref, preco_ref, valor_item_ref,
                 situacao_pedido, motivo_pedido, desc_motivo_pedido, pedido_cancelado,
                 entrega_pedido, produto_codigo_ref, produto_ref, observacao_ref,
-                cidade, uf, origem_ref
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                cidade, uf, origem_ref,
+                forma_pagamento, condicao_pagamento, comprador_ref
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             inserts,
         )
@@ -876,60 +891,280 @@ def recarregar_orcamentos(conn: sqlite3.Connection, numeros, fb_conn: Any = None
     return gravadas
 
 
+def _formatar_cep(raw: str) -> str:
+    dig = re.sub(r"\D+", "", raw or "")
+    if len(dig) == 8:
+        return f"{dig[:5]}-{dig[5:]}"
+    return (raw or "").strip()
+
+
+def _formatar_endereco_entidade(row: dict) -> str:
+    logradouro = _txt(row.get("ENDERECO"))
+    numero = _txt(row.get("NUMERO"))
+    complemento = _txt(row.get("COMPLEMENTO"))
+    bairro = _txt(row.get("BAIRRO"))
+    cidade = _txt(row.get("CIDADE"))
+    uf = _txt(row.get("UF")).upper()
+    cep = _formatar_cep(_txt(row.get("CEP")))
+
+    partes: list[str] = []
+    if logradouro:
+        partes.append(f"{logradouro}, {numero}" if numero else logradouro)
+    if complemento:
+        partes.append(complemento)
+    if bairro:
+        partes.append(bairro)
+    if cidade and uf:
+        partes.append(f"{cidade}/{uf}")
+    elif cidade:
+        partes.append(cidade)
+    elif uf:
+        partes.append(uf)
+    if cep:
+        partes.append(f"CEP {cep}")
+    return " · ".join(partes)
+
+
+def _formatar_telefone_entidade(row: dict) -> str:
+    ddd = re.sub(r"\D+", "", _txt(row.get("DDD_FONE")))
+    fone = _txt(row.get("TELEFONE")) or _txt(row.get("FONE_COMPL")) or _txt(row.get("FONE_COB"))
+    if not fone:
+        return ""
+    if ddd and not fone.startswith("(") and not fone.startswith(ddd):
+        return f"({ddd}) {fone}"
+    return fone
+
+
+def _prioridade_contato(tipo: str) -> int:
+    t = (tipo or "").strip().upper()
+    if "COMPR" in t:
+        return 0
+    if "COMERC" in t or "VEND" in t or "GEREN" in t:
+        return 1
+    if "AGEND" in t or "FINANC" in t:
+        return 2
+    if "NFE" in t:
+        return 3
+    return 4
+
+
+def _montar_mapa_contatos(contatos_rows: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """Escolhe o melhor contato (nome + fone) por CODCLI."""
+    melhor: dict[str, tuple[int, str]] = {}
+    for row in contatos_rows:
+        cod = _txt(row.get("CODCLI"))
+        nome = _txt(row.get("NOME"))
+        if not cod or not nome:
+            continue
+        fone = _txt(row.get("FONE"))
+        tipo = _txt(row.get("TIPO"))
+        prio = _prioridade_contato(tipo)
+        # Ignora fone lixo muito curto (ex: '33')
+        fone_ok = fone if len(re.sub(r"\D+", "", fone)) >= 8 else ""
+        texto = f"{nome} ({fone_ok})" if fone_ok else nome
+        if cod not in melhor or prio < melhor[cod][0]:
+            melhor[cod] = (prio, texto)
+
+    exato = {cod: txt for cod, (_, txt) in melhor.items()}
+    norm: dict[str, str] = {}
+    for cod, txt in exato.items():
+        cn = cod.lstrip("0")
+        if cn and cn not in norm:
+            norm[cn] = txt
+    return exato, norm
+
+
 def sincronizar_status_entidades(
     conn: sqlite3.Connection,
     *,
     fb_conn: Any = None,
     rows: list[dict] | None = None,
+    contatos_rows: list[dict] | None = None,
 ) -> int:
-    """Atualiza bloqueado e ativo_sisplan na tabela customers a partir de ENTIDADE_001."""
+    """Atualiza status (bloqueado/ativo) e dados cadastrais em customers a partir de ENTIDADE_001."""
     from crm_npd import legacy_monolith as m
 
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
-    if "bloqueado" not in cols:
-        conn.execute("ALTER TABLE customers ADD COLUMN bloqueado INTEGER NOT NULL DEFAULT 0")
-    if "ativo_sisplan" not in cols:
-        conn.execute("ALTER TABLE customers ADD COLUMN ativo_sisplan INTEGER NOT NULL DEFAULT 1")
+    for col_def in (
+        ("bloqueado", "INTEGER NOT NULL DEFAULT 0"),
+        ("ativo_sisplan", "INTEGER NOT NULL DEFAULT 1"),
+        ("cnpj", "TEXT"),
+        ("ie", "TEXT"),
+        ("razao_social", "TEXT"),
+        ("endereco", "TEXT"),
+        ("telefone", "TEXT"),
+        ("email", "TEXT"),
+        ("contato", "TEXT"),
+        ("cidade", "TEXT"),
+        ("uf", "TEXT"),
+    ):
+        if col_def[0] not in cols:
+            conn.execute(f"ALTER TABLE customers ADD COLUMN {col_def[0]} {col_def[1]}")
 
     entidades = rows if rows is not None else executar_select_dicts(CRM_ENTIDADES_STATUS, conn=fb_conn)
     if not entidades:
         return 0
 
-    status_exato: dict[str, tuple[int, int]] = {}
-    status_norm: dict[str, tuple[int, int]] = {}
+    if contatos_rows is None and rows is None:
+        try:
+            contatos_rows = executar_select_dicts(CRM_ENTIDADES_CONTATOS, conn=fb_conn)
+        except Exception:
+            contatos_rows = []
+    cont_exato, cont_norm = _montar_mapa_contatos(contatos_rows or [])
+
+    dados_exato: dict[str, tuple] = {}
+    dados_norm: dict[str, tuple] = {}
     for row in entidades:
         cod = _txt(row.get("CODCLI"))
         if not cod:
             continue
         bloq = 1 if _txt(row.get("BLOQUEIO")).upper() == "S" else 0
         ativ = 0 if _txt(row.get("ATIVO")).upper() == "N" else 1
-        status_exato[cod] = (bloq, ativ)
+        cnpj = _txt(row.get("CNPJ"))
+        ie = _txt(row.get("IE"))
+        razao = _txt(row.get("RAZAO_SOCIAL"))
+        endereco = _formatar_endereco_entidade(row)
+        telefone = _formatar_telefone_entidade(row)
+        email = _txt(row.get("EMAIL"))
+        cidade = _txt(row.get("CIDADE"))
+        uf = _txt(row.get("UF")).upper()
+        contato = cont_exato.get(cod) or cont_norm.get(cod.lstrip("0")) or ""
+        tupla = (bloq, ativ, cnpj, ie, razao, endereco, telefone, email, contato, cidade, uf)
+        dados_exato[cod] = tupla
         cod_n = cod.lstrip("0")
-        if cod_n and cod_n not in status_norm:
-            status_norm[cod_n] = (bloq, ativ)
+        if cod_n and cod_n not in dados_norm:
+            dados_norm[cod_n] = tupla
 
     clientes = conn.execute(
-        "SELECT id, COALESCE(codigo, '') AS codigo, COALESCE(bloqueado, 0) AS bloqueado, COALESCE(ativo_sisplan, 1) AS ativo_sisplan FROM customers"
+        """
+        SELECT id, COALESCE(codigo, '') AS codigo,
+               COALESCE(bloqueado, 0) AS bloqueado,
+               COALESCE(ativo_sisplan, 1) AS ativo_sisplan,
+               COALESCE(cnpj, '') AS cnpj,
+               COALESCE(ie, '') AS ie,
+               COALESCE(razao_social, '') AS razao_social,
+               COALESCE(endereco, '') AS endereco,
+               COALESCE(telefone, '') AS telefone,
+               COALESCE(email, '') AS email,
+               COALESCE(contato, '') AS contato,
+               COALESCE(cidade, '') AS cidade,
+               COALESCE(uf, '') AS uf
+        FROM customers
+        """
     ).fetchall()
 
-    updates: list[tuple[int, int, int]] = []
+    updates: list[tuple] = []
     for cli in clientes:
         cod = str(cli["codigo"] or "").strip()
         if not cod:
             continue
-        par = status_exato.get(cod) or status_norm.get(cod.lstrip("0"))
-        if par is None:
+        tupla = dados_exato.get(cod) or dados_norm.get(cod.lstrip("0"))
+        if tupla is None:
             continue
-        bloq, ativ = par
-        if int(cli["bloqueado"] or 0) != bloq or int(cli["ativo_sisplan"] if cli["ativo_sisplan"] is not None else 1) != ativ:
-            updates.append((bloq, ativ, int(cli["id"])))
+        bloq, ativ, cnpj, ie, razao, endereco, telefone, email, contato, cidade, uf = tupla
+        novo_cidade = cidade or str(cli["cidade"] or "")
+        novo_uf = uf or str(cli["uf"] or "")
+        novo_cnpj = cnpj or str(cli["cnpj"] or "")
+        novo_ie = ie or str(cli["ie"] or "")
+        novo_razao = razao or str(cli["razao_social"] or "")
+        novo_end = endereco or str(cli["endereco"] or "")
+        novo_tel = telefone or str(cli["telefone"] or "")
+        novo_email = email or str(cli["email"] or "")
+        novo_cont = contato or str(cli["contato"] or "")
+        atual_tupla = (
+            int(cli["bloqueado"] or 0),
+            int(cli["ativo_sisplan"] if cli["ativo_sisplan"] is not None else 1),
+            str(cli["cnpj"] or ""),
+            str(cli["ie"] or ""),
+            str(cli["razao_social"] or ""),
+            str(cli["endereco"] or ""),
+            str(cli["telefone"] or ""),
+            str(cli["email"] or ""),
+            str(cli["contato"] or ""),
+            str(cli["cidade"] or ""),
+            str(cli["uf"] or ""),
+        )
+        nova_tupla = (bloq, ativ, novo_cnpj, novo_ie, novo_razao, novo_end, novo_tel, novo_email, novo_cont, novo_cidade, novo_uf)
+        if atual_tupla != nova_tupla:
+            updates.append((*nova_tupla, int(cli["id"])))
 
     if updates:
         conn.executemany(
-            "UPDATE customers SET bloqueado = ?, ativo_sisplan = ? WHERE id = ?",
+            """
+            UPDATE customers
+            SET bloqueado = ?, ativo_sisplan = ?, cnpj = ?, ie = ?, razao_social = ?,
+                endereco = ?, telefone = ?, email = ?, contato = ?, cidade = ?, uf = ?
+            WHERE id = ?
+            """,
             updates,
         )
 
     m.set_setting(conn, "sisplan_entidades_status_synced_at", m.now_iso())
     logger.info("sync.entidades_status lidas=%s atualizadas=%s", len(entidades), len(updates))
+    return len(updates)
+
+
+def sincronizar_pagamentos_pedidos(
+    conn: sqlite3.Connection,
+    *,
+    fb_conn: Any = None,
+    rows: list[dict] | None = None,
+) -> int:
+    """Atualiza forma_pagamento, condicao_pagamento e comprador_ref em orders a partir de PEDIDO_001."""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    for col in ("forma_pagamento", "condicao_pagamento", "comprador_ref"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
+
+    pag_rows = rows if rows is not None else executar_select_dicts(CRM_PEDIDOS_PAGAMENTO, conn=fb_conn)
+    if not pag_rows:
+        return 0
+
+    por_ped: dict[str, tuple[str, str, str]] = {}
+    for row in pag_rows:
+        ped = _txt(row.get("PEDIDO"))
+        if not ped:
+            continue
+        fp = _txt(row.get("FORMA_PAGAMENTO"))
+        cp = _txt(row.get("CONDICAO_PAGAMENTO"))
+        comp = _txt(row.get("COMPRADOR"))
+        if fp or cp or comp:
+            por_ped[ped] = (fp, cp, comp)
+
+    existentes = conn.execute(
+        """
+        SELECT DISTINCT pedido,
+               COALESCE(forma_pagamento, '') AS fp,
+               COALESCE(condicao_pagamento, '') AS cp,
+               COALESCE(comprador_ref, '') AS comp
+        FROM orders
+        WHERE pedido IS NOT NULL AND TRIM(pedido) <> ''
+        """
+    ).fetchall()
+
+    updates: list[tuple[str, str, str, str]] = []
+    vistos: set[str] = set()
+    for ex in existentes:
+        ped_raw = str(ex["pedido"] or "")
+        ped = ped_raw.strip()
+        if not ped or ped_raw in vistos:
+            continue
+        vistos.add(ped_raw)
+        novo = por_ped.get(ped) or por_ped.get(ped.lstrip("0"))
+        if novo is None:
+            continue
+        if (str(ex["fp"] or ""), str(ex["cp"] or ""), str(ex["comp"] or "")) != novo:
+            updates.append((novo[0], novo[1], novo[2], ped_raw))
+
+    if updates:
+        conn.executemany(
+            """
+            UPDATE orders
+            SET forma_pagamento = ?, condicao_pagamento = ?, comprador_ref = ?
+            WHERE pedido = ?
+            """,
+            updates,
+        )
+
+    logger.info("sync.pagamentos_pedidos lidos=%s atualizados=%s", len(pag_rows), len(updates))
     return len(updates)

@@ -17751,6 +17751,28 @@ def medidas_exportar():
 @app.route("/cliente/<int:cliente_id>")
 @login_required
 def cliente_360(cliente_id):
+        from crm_npd.services.cliente_perfil import (
+            obter_dados_cadastrais_cliente,
+            obter_serie_recompra_mensal,
+            obter_ultima_compra_detalhada,
+        )
+
+        def _fmt_qtd_p(val: float) -> str:
+            try:
+                n = float(val or 0.0)
+                if abs(n - round(n)) < 1e-4:
+                    return f"{int(round(n)):,}".replace(",", ".")
+                return f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            except Exception:
+                return str(val)
+
+        def _fmt_unit_p(val: float) -> str:
+            try:
+                n = float(val or 0.0)
+                return "R$ " + f"{n:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            except Exception:
+                return "R$ 0,00"
+
         with conectar() as conn:
             cliente = conn.execute("""
                 SELECT id, nome, codigo
@@ -17775,9 +17797,13 @@ def cliente_360(cliente_id):
             placeholders = ",".join("?" for _ in customer_ids)
     
             # -----------------------------
-            # Métricas consolidadas
+            # Métricas, Cadastro e Última Compra
             # -----------------------------
             metrics = cliente_metrics(conn, cliente_id)
+            cadastro = obter_dados_cadastrais_cliente(conn, cliente_id, customer_ids)
+            ultima_compra_det = obter_ultima_compra_detalhada(conn, customer_ids)
+            if not cadastro["contato"] and ultima_compra_det and ultima_compra_det.get("comprador"):
+                cadastro["contato"] = ultima_compra_det["comprador"]
     
             # Complementos comerciais do score
             score_map = build_identity_score_map(conn, customer_ids_scope=customer_ids)
@@ -17824,111 +17850,114 @@ def cliente_360(cliente_id):
             measure_stats = get_identity_measure_stats(conn, customer_ids, limit=12)
 
             # -----------------------------
-            # Gráfico de recompra
+            # Gráfico de recompra (agrupado por mês e ano)
             # -----------------------------
-            hist_asc = sorted(historico, key=lambda x: x['data_emissao'])
-            labels = [h['data_emissao'][5:] for h in hist_asc if h['data_emissao']]
-            values = [float(h['valor'] or 0) for h in hist_asc if h['data_emissao']]
+            labels, values = obter_serie_recompra_mensal(conn, customer_ids, limite_meses=18)
     
             grafico_recompra = None
             if values:
-                grafico_recompra = line_chart(labels, [("Compras", values)], "Padrão de Recompra (Últimas 20)")
+                grafico_recompra = line_chart(labels, [("Compras", values)], "Ritmo de Recompra (Mês / Ano)")
     
             # --- HTML ---
             body_html = render_template_string(r"""
+    <style>
+      .cli-cad-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 20px}
+      @media(max-width:991px){.cli-cad-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+      @media(max-width:575px){.cli-cad-grid{grid-template-columns:1fr}}
+      .cli-cad-item--full{grid-column:1 / -1}
+      .cli-cad-label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#64748b;margin-bottom:3px}
+      .cli-cad-val{font-size:13.5px;font-weight:600;color:#0f172a;word-break:break-word}
+      .cli-ped-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px;padding:12px 14px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;margin-bottom:14px}
+      @media(max-width:575px){.cli-ped-meta{grid-template-columns:1fr}}
+      .cli-ped-label{font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#64748b}
+      .cli-ped-val{font-size:13px;font-weight:600;color:#0f172a;margin-top:2px}
+      .cli-item-row{padding:8px 11px;border-radius:10px;background:#f8fafc;border:1px solid #eef2f7}
+      .cli-item-name{font-size:12.5px;font-weight:600;color:#1e293b;line-height:1.3}
+      .cli-item-nums{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#475569;margin-top:3px}
+      .cli-item-nums strong{color:#0f172a;font-weight:700}
+    </style>
+
     <div class="page-hero mb-4">
       <div class="d-flex align-items-center justify-content-between flex-wrap gap-3 position-relative" style="z-index:1">
-        <div><div class="small text-uppercase fw-bold mb-2" style="letter-spacing:.12em;color:#86dbe6">Cliente 360</div><div class="hero-title">{{ identity_nome }}</div><div class="hero-sub mt-1">Visão consolidada da identidade comercial · matriz + filiais</div>
-          <div class="d-flex flex-wrap gap-2 mt-3">
+        <div>
+          <div class="small text-uppercase fw-bold mb-2" style="letter-spacing:.12em;color:#86dbe6">Cliente 360{% if cadastro.codigo %} · Cód. {{ cadastro.codigo }}{% endif %}</div>
+          <div class="hero-title">{{ identity_nome }}</div>
+          <div class="hero-sub mt-1">Visão consolidada da identidade comercial · matriz + filiais</div>
+          <div class="d-flex flex-wrap gap-2 mt-3 align-items-center">
             <span class="badge rounded-pill text-bg-{{ score_info['cor'] }}">
               Score {{ score_info['score'] }} · {{ score_info['faixa'] }} · {{ score_info['label'] }}
             </span>
-    
+
+            {% if metrics.status == "ATIVO" %}
+              <span class="badge rounded-pill text-bg-success">Status: Ativo</span>
+            {% elif metrics.status == "EM RISCO" %}
+              <span class="badge rounded-pill text-bg-warning">Status: Em risco</span>
+            {% elif metrics.status == "INATIVO" %}
+              <span class="badge rounded-pill text-bg-danger">Status: Inativo</span>
+            {% else %}
+              <span class="badge rounded-pill text-bg-info">Status: {{ metrics.status }}</span>
+            {% endif %}
+
             <span class="badge rounded-pill text-bg-{{ score_info['prioridade_cor'] }}">
               Prioridade {{ score_info['prioridade'] }}
             </span>
-    
+
+            {% if cadastro.bloqueado %}
+              <span class="badge rounded-pill text-bg-danger">Bloqueado</span>
+            {% endif %}
+            {% if cadastro.inativo %}
+              <span class="badge rounded-pill text-bg-secondary">Inativo no Sisplan</span>
+            {% endif %}
             {% if metrics.transferido %}
-              <span class="badge bg-info">Transferido</span>
+              <span class="badge rounded-pill bg-info">Transferido</span>
             {% endif %}
             {% if metrics.novo_empresa %}
-              <span class="badge bg-success">Novo da Empresa</span>
+              <span class="badge rounded-pill bg-success">Novo da Empresa</span>
             {% endif %}
           </div>
-    
           <div class="hero-sub mt-2">{{ score_info['prioridade_motivo'] }}</div>
         </div>
         <div class="d-flex flex-wrap gap-2"><a href="{{ url_for('medidas', cliente_id=cliente_id, identity_key=identity_key, origem_nome=identity_nome) }}" class="btn btn-light">Ver medidas</a><a href="{{ url_for('clientes') }}" class="btn btn-outline-light">Voltar</a></div>
       </div>
     </div>
 
-    <div class="row mb-4 g-3">
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Status</small><br>
-          <div class="mt-1 fw-bold">
-            {% if metrics.status == "ATIVO" %}<span class="text-success">🟢 Ativo</span>
-            {% elif metrics.status == "EM RISCO" %}<span class="text-warning">🟡 Em risco</span>
-            {% elif metrics.status == "INATIVO" %}<span class="text-danger">🔴 Inativo</span>
-            {% else %}{{ metrics.status }}{% endif %}
+    <div class="cardx p-4 mb-4">
+      <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+        <div class="h6 mb-0 fw-bold text-dark"><i class="bi bi-building text-primary me-2"></i>Dados do Cliente</div>
+        {% if cadastro.codigo %}<span class="small text-muted">Cód. Sisplan {{ cadastro.codigo }}</span>{% endif %}
+      </div>
+      <div class="cli-cad-grid">
+        <div>
+          <div class="cli-cad-label">Razão Social</div>
+          <div class="cli-cad-val">{{ cadastro.razao_social or "—" }}</div>
+        </div>
+        <div>
+          <div class="cli-cad-label">CNPJ</div>
+          <div class="cli-cad-val">{{ cadastro.cnpj or "—" }}</div>
+        </div>
+        <div>
+          <div class="cli-cad-label">Inscrição Estadual (IE)</div>
+          <div class="cli-cad-val">{{ cadastro.ie or "—" }}</div>
+        </div>
+        <div>
+          <div class="cli-cad-label">Telefone</div>
+          <div class="cli-cad-val">{{ cadastro.telefone or "—" }}</div>
+        </div>
+        <div>
+          <div class="cli-cad-label">E-mail</div>
+          <div class="cli-cad-val">
+            {% if cadastro.email %}
+              <a href="mailto:{{ cadastro.email }}" class="text-decoration-none">{{ cadastro.email }}</a>
+            {% else %}—{% endif %}
           </div>
         </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Score Cliente</small><br>
-          <div class="mt-1 h5 mb-0">{{ score_info['score'] }}</div>
-          <div class="small text-muted">{{ score_info['faixa'] }} · {{ score_info['label'] }}</div>
+        <div>
+          <div class="cli-cad-label">Contato</div>
+          <div class="cli-cad-val">{{ cadastro.contato or "—" }}</div>
         </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Prioridade</small><br>
-          <div class="mt-1">
-            <span class="badge rounded-pill text-bg-{{ score_info['prioridade_cor'] }}">
-              {{ score_info['prioridade'] }}
-            </span>
-          </div>
-          <div class="small text-muted mt-1">{{ score_info['prioridade_motivo'] }}</div>
-        </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Fat. (Ciclo Atual)</small><br>
-          <div class="mt-1 h5 mb-0">{{ format_brl(metrics.total_ciclo) }}</div>
-        </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Notas (Ciclo)</small><br>
-          <div class="mt-1 h5 mb-0">{{ metrics.pedidos_ciclo }}</div>
-        </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Dias s/ compra</small><br>
-          <div class="mt-1 h5 mb-0">{{ metrics.dias_ultima if metrics.dias_ultima is not none else "-" }}</div>
-        </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Recompra média</small><br>
-          <div class="mt-1 h5 mb-0">
-            {% if metrics.intervalo %}{{ metrics.intervalo }} dias{% else %}-{% endif %}
-          </div>
-        </div>
-      </div>
-    
-      <div class="col-12 col-md-6 col-xl-3">
-        <div class="cardx p-3 h-100">
-          <small class="muted text-uppercase">Projeção (Mês)</small><br>
-          <div class="mt-1 h5 mb-0 text-primary">{{ format_brl(metrics.projecao) }}</div>
+        <div class="cli-cad-item--full">
+          <div class="cli-cad-label">Endereço</div>
+          <div class="cli-cad-val">{{ cadastro.endereco or "—" }}</div>
         </div>
       </div>
     </div>
@@ -17936,32 +17965,100 @@ def cliente_360(cliente_id):
     <div class="row g-3 mb-4">
         <div class="col-12 col-lg-6">
             <div class="cardx p-4 h-100" style="border-left: 5px solid #0d6efd;">
-                <div class="h5 mb-3 text-primary fw-bold">Análise da Última Compra</div>
-                
-                {% if metrics.ultima_compra %}
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                  <div class="h5 mb-0 text-primary fw-bold">Análise da Última Compra</div>
+                  {% if ultima_compra_det %}
+                    <span class="badge rounded-pill text-bg-light border text-dark">
+                      {% if ultima_compra_det.pedido_programado %}
+                        {{ ultima_compra_det.qtd_pedidos }} pedidos no dia
+                      {% elif ultima_compra_det.numeros_pedidos %}
+                        {{ 'NF' if ultima_compra_det.origem == 'nota' else 'Pedido' }} {{ ultima_compra_det.numeros_pedidos[0] }}
+                      {% endif %}
+                    </span>
+                  {% endif %}
+                </div>
+
+                {% if ultima_compra_det %}
                     <div class="d-flex justify-content-between align-items-end mb-3">
                         <div>
-                            <div class="muted text-uppercase small">Valor da NF</div>
-                            <div class="display-6 fw-bold">{{ format_brl(metrics.ultima_compra.valor) }}</div>
+                            <div class="muted text-uppercase small">Valor da última compra</div>
+                            <div class="display-6 fw-bold">{{ format_brl(ultima_compra_det.valor_total) }}</div>
                         </div>
                         <div class="text-end">
                             <div class="muted text-uppercase small">Data</div>
-                            <div class="h5 mb-0">{{ metrics.ultima_compra.data }}</div>
-                            <small class="text-muted">Há {{ metrics.dias_ultima }} dias</small>
+                            <div class="h5 mb-0">{{ ultima_compra_det.data_fmt }}</div>
+                            <small class="text-muted">Há {{ ultima_compra_det.dias }} dias</small>
                         </div>
                     </div>
-                    
-                    <div class="p-3 bg-light rounded border">
-                        <div class="d-flex align-items-center gap-2 mb-1">
-                            <span class="fw-bold text-dark">Impacto na Meta:</span>
-                            <div class="progress flex-grow-1" style="height: 8px;">
-                                <div class="progress-bar bg-success" style="width: {{ metrics.ultima_compra.pct_meta }}%"></div>
-                            </div>
-                            <span class="fw-bold text-success">{{ "%.2f"|format(metrics.ultima_compra.pct_meta) }}%</span>
+
+                    <div class="cli-ped-meta">
+                        <div>
+                            <div class="cli-ped-label">Forma de pagamento</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.forma_pagamento or "—" }}</div>
                         </div>
-                        <div class="small text-muted">
-                            Vendedor responsável: <b>{{ metrics.ultima_compra.vendedor or "—" }}</b>
+                        <div>
+                            <div class="cli-ped-label">Condição de pagamento</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.condicao_pagamento or "—" }}</div>
                         </div>
+                        <div>
+                            <div class="cli-ped-label">Condição de entrega</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.condicao_entrega or "—" }}</div>
+                        </div>
+                        <div>
+                            <div class="cli-ped-label">Vendedor responsável</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.vendedor or "—" }}</div>
+                        </div>
+                        {% if ultima_compra_det.pedido_programado %}
+                        <div>
+                            <div class="cli-ped-label">Pedidos no mesmo dia</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.numeros_pedidos|join(', ') }}</div>
+                        </div>
+                        {% if ultima_compra_det.ultima_entrega %}
+                        <div>
+                            <div class="cli-ped-label">Última entrega programada</div>
+                            <div class="cli-ped-val">{{ ultima_compra_det.ultima_entrega }}</div>
+                        </div>
+                        {% endif %}
+                        {% endif %}
+                    </div>
+
+                    <div class="small text-uppercase fw-bold muted mb-2">Itens da última compra ({{ ultima_compra_det.itens|length }})</div>
+                    <div class="d-flex flex-column gap-2">
+                      {% for it in ultima_compra_det.itens[:4] %}
+                        <div class="cli-item-row">
+                          <div class="cli-item-name">{{ it.produto }}</div>
+                          <div class="cli-item-nums">
+                            <span>Qtd: <strong>{{ fmt_qtd(it.quantidade) }}</strong></span>
+                            <span>Unit.: <strong>{{ fmt_unit(it.valor_unitario) }}</strong></span>
+                            <span>Total: <strong>{{ format_brl(it.valor_total) }}</strong></span>
+                            {% if it.qtd_pedidos_item > 1 %}
+                              <span class="text-primary">({{ it.qtd_pedidos_item }} entregas)</span>
+                            {% endif %}
+                          </div>
+                        </div>
+                      {% endfor %}
+                      {% if ultima_compra_det.itens|length > 4 %}
+                        <div class="collapse" id="cliUltimaCompraMaisItens">
+                          <div class="d-flex flex-column gap-2 mt-1">
+                            {% for it in ultima_compra_det.itens[4:] %}
+                              <div class="cli-item-row">
+                                <div class="cli-item-name">{{ it.produto }}</div>
+                                <div class="cli-item-nums">
+                                  <span>Qtd: <strong>{{ fmt_qtd(it.quantidade) }}</strong></span>
+                                  <span>Unit.: <strong>{{ fmt_unit(it.valor_unitario) }}</strong></span>
+                                  <span>Total: <strong>{{ format_brl(it.valor_total) }}</strong></span>
+                                  {% if it.qtd_pedidos_item > 1 %}
+                                    <span class="text-primary">({{ it.qtd_pedidos_item }} entregas)</span>
+                                  {% endif %}
+                                </div>
+                              </div>
+                            {% endfor %}
+                          </div>
+                        </div>
+                        <button class="btn btn-sm btn-link text-start p-0 text-decoration-none fw-semibold" type="button" data-bs-toggle="collapse" data-bs-target="#cliUltimaCompraMaisItens">
+                          + Ver mais {{ ultima_compra_det.itens|length - 4 }} ite{{ 'ns' if (ultima_compra_det.itens|length - 4) != 1 else 'm' }}
+                        </button>
+                      {% endif %}
                     </div>
                 {% else %}
                     <div class="text-muted py-4">Sem dados de última compra.</div>
@@ -17970,7 +18067,7 @@ def cliente_360(cliente_id):
         </div>
 
         <div class="col-12 col-lg-6">
-            <div class="viz-card h-100"><div class="viz-head"><div><div class="viz-title">Ritmo de recompra</div><div class="viz-sub">Últimas compras em ordem cronológica.</div></div></div><div class="viz-body">{% if grafico_recompra %}<img src="data:image/png;base64,{{ grafico_recompra }}">{% else %}<div class="text-muted">Sem histórico suficiente para gráfico.</div>{% endif %}</div></div>
+            <div class="viz-card h-100"><div class="viz-head"><div><div class="viz-title">Ritmo de recompra</div><div class="viz-sub">Compras agrupadas por mês e ano em ordem cronológica.</div></div></div><div class="viz-body">{% if grafico_recompra %}<img src="data:image/png;base64,{{ grafico_recompra }}">{% else %}<div class="text-muted">Sem histórico suficiente para gráfico.</div>{% endif %}</div></div>
           <div class="d-flex flex-wrap gap-2 mt-2">
             <span class="badge rounded-pill text-bg-light border text-dark">Medida mais comprada: {{ measure_stats['top_measure'] }}</span>
             <span class="badge rounded-pill text-bg-light border text-dark">Participação: {{ measure_stats['top_share'] }}%</span>
@@ -18069,6 +18166,8 @@ def cliente_360(cliente_id):
     </div>
     """,
     cliente=cliente,
+    cadastro=cadastro,
+    ultima_compra_det=ultima_compra_det,
     identity_nome=identity_nome,
     identity_key=identity_key,
     cliente_id=cliente_id,
@@ -18076,6 +18175,8 @@ def cliente_360(cliente_id):
     tarefas=tarefas,
     historico=historico,
     format_brl=format_brl,
+    fmt_qtd=_fmt_qtd_p,
+    fmt_unit=_fmt_unit_p,
     grafico_recompra=grafico_recompra,
     score_info=score_info,
     measure_stats=measure_stats
