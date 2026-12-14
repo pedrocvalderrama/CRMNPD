@@ -23,6 +23,7 @@ from crm_npd.repositories.firebird.conexao import (
     executar_select_dicts,
 )
 from crm_npd.repositories.firebird.consultas import (
+    CRM_ENTIDADES_STATUS,
     CRM_FATURAMENTO,
     CRM_FATURAMENTO_DEMO,
     CRM_FATURAMENTO_ENTRADA,
@@ -94,6 +95,12 @@ def sincronizar_crm(conn: sqlite3.Connection) -> dict[str, int]:
     m.set_setting(conn, "sisplan_snapshot_synced_at", agora)
     m.set_setting(conn, "sisplan_database", descricao_conexao())
     conn.commit()
+
+    try:
+        sincronizar_status_entidades(conn)
+        conn.commit()
+    except Exception:
+        logger.exception("sync.status_entidades falhou (fatos ja gravados)")
 
     try:
         from crm_npd.sync.cdc import alinhar_checkpoint_ao_sisplan
@@ -867,3 +874,62 @@ def recarregar_orcamentos(conn: sqlite3.Connection, numeros, fb_conn: Any = None
     gravadas = _gravar_orcamentos(conn, m, rows, agora)
     logger.info("cdc.orcamentos chaves=%s linhas=%s", len(chaves), gravadas)
     return gravadas
+
+
+def sincronizar_status_entidades(
+    conn: sqlite3.Connection,
+    *,
+    fb_conn: Any = None,
+    rows: list[dict] | None = None,
+) -> int:
+    """Atualiza bloqueado e ativo_sisplan na tabela customers a partir de ENTIDADE_001."""
+    from crm_npd import legacy_monolith as m
+
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
+    if "bloqueado" not in cols:
+        conn.execute("ALTER TABLE customers ADD COLUMN bloqueado INTEGER NOT NULL DEFAULT 0")
+    if "ativo_sisplan" not in cols:
+        conn.execute("ALTER TABLE customers ADD COLUMN ativo_sisplan INTEGER NOT NULL DEFAULT 1")
+
+    entidades = rows if rows is not None else executar_select_dicts(CRM_ENTIDADES_STATUS, conn=fb_conn)
+    if not entidades:
+        return 0
+
+    status_exato: dict[str, tuple[int, int]] = {}
+    status_norm: dict[str, tuple[int, int]] = {}
+    for row in entidades:
+        cod = _txt(row.get("CODCLI"))
+        if not cod:
+            continue
+        bloq = 1 if _txt(row.get("BLOQUEIO")).upper() == "S" else 0
+        ativ = 0 if _txt(row.get("ATIVO")).upper() == "N" else 1
+        status_exato[cod] = (bloq, ativ)
+        cod_n = cod.lstrip("0")
+        if cod_n and cod_n not in status_norm:
+            status_norm[cod_n] = (bloq, ativ)
+
+    clientes = conn.execute(
+        "SELECT id, COALESCE(codigo, '') AS codigo, COALESCE(bloqueado, 0) AS bloqueado, COALESCE(ativo_sisplan, 1) AS ativo_sisplan FROM customers"
+    ).fetchall()
+
+    updates: list[tuple[int, int, int]] = []
+    for cli in clientes:
+        cod = str(cli["codigo"] or "").strip()
+        if not cod:
+            continue
+        par = status_exato.get(cod) or status_norm.get(cod.lstrip("0"))
+        if par is None:
+            continue
+        bloq, ativ = par
+        if int(cli["bloqueado"] or 0) != bloq or int(cli["ativo_sisplan"] if cli["ativo_sisplan"] is not None else 1) != ativ:
+            updates.append((bloq, ativ, int(cli["id"])))
+
+    if updates:
+        conn.executemany(
+            "UPDATE customers SET bloqueado = ?, ativo_sisplan = ? WHERE id = ?",
+            updates,
+        )
+
+    m.set_setting(conn, "sisplan_entidades_status_synced_at", m.now_iso())
+    logger.info("sync.entidades_status lidas=%s atualizadas=%s", len(entidades), len(updates))
+    return len(updates)

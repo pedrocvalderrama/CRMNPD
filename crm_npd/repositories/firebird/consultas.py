@@ -391,6 +391,17 @@ WHERE R.STATUS = 'DUPL'
 """
 
 
+CRM_ENTIDADES_STATUS = """
+SELECT
+    E.CODCLI AS CODCLI,
+    COALESCE(E.BLOQUEIO, 'N') AS BLOQUEIO,
+    COALESCE(E.ATIVO, 'S') AS ATIVO
+FROM ENTIDADE_001 E
+WHERE E.CODCLI IS NOT NULL
+  AND TRIM(COALESCE(E.CODCLI, '')) <> ''
+"""
+
+
 def anexar_and(sql: str, clausula: str) -> str:
     """Acrescenta um AND/WHERE a um SELECT canonico, sem alterar as regras."""
     texto = (sql or "").strip().rstrip(";")

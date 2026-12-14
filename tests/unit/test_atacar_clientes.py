@@ -248,16 +248,32 @@ def test_rota_atacar_clientes_menu_vendedora_e_renderizacao() -> None:
         assert resp.status_code == 200
         html = resp.get_data(as_text=True)
         assert "Atacar Clientes" in html
+        # Inicia mostrando apenas a tabela de 6 meses
         assert "Clientes sem comprar há 6 meses" in html
-        assert "Clientes sem comprar há 12 meses" in html
+        assert "Clientes sem comprar há 12 meses" not in html
+        assert "Mostrar Bloqueados" in html
+        assert "Mostrar Inativos" in html
+        # Padrao: bloqueados desmarcado (link ativa bloqueados=1) e inativos marcado (link desativa inativos=0)
+        assert "bloqueados=1" in html
+        assert "inativos=0" in html
         assert 'class="form-select desempenho-multi" name="equipe"' in html
         assert 'class="form-select desempenho-multi" name="vendedor"' in html
+        assert "faixa=12m" in html
         # Verifica ordem no menu Minha rotina: Minha Visao -> Atacar Clientes -> Oportunidades
         pos_visao = html.find("Minha Visão")
         pos_atacar_menu = html.find("Atacar Clientes", pos_visao)
         pos_oport = html.find("Oportunidades", pos_visao)
         assert pos_visao != -1 and pos_atacar_menu != -1 and pos_oport != -1
         assert pos_visao < pos_atacar_menu < pos_oport
+
+        # Ao alternar para 12+ meses, mostra apenas a tabela de 12 meses preservando filtros
+        resp_12m = client.get("/atacar-clientes?faixa=12m&equipe=INTERNO")
+        assert resp_12m.status_code == 200
+        html_12m = resp_12m.get_data(as_text=True)
+        assert "Clientes sem comprar há 12 meses" in html_12m
+        assert "Clientes sem comprar há 6 meses" not in html_12m
+        assert '<input type="hidden" name="faixa" value="12m">' in html_12m
+        assert "faixa=6m" in html_12m and "equipe=INTERNO" in html_12m
 
     if admin_row is not None:
         with client.session_transaction() as sess:
@@ -340,7 +356,57 @@ def test_filtros_adicionais_multiplos_e_linhas_excel() -> None:
     assert len(linhas) == 1
     assert len(linhas[0]) == len(EXCEL_HEADERS_ATACAR)
     assert linhas[0][0] == "ALPHA"
-    assert linhas[0][15] == "SACOLAS PERSONALIZADAS"
-    assert linhas[0][16] == "SACOLA ALPHA"
-    assert linhas[0][20] == 1.0
-    assert linhas[0][21] == 1000.0
+    assert linhas[0][6] == "Ativo"
+    assert linhas[0][16] == "SACOLAS PERSONALIZADAS"
+    assert linhas[0][17] == "SACOLA ALPHA"
+    assert linhas[0][21] == 1.0
+    assert linhas[0][22] == 1000.0
+
+
+def test_filtros_bloqueados_inativos_e_sincronizacao_entidade() -> None:
+    """Verifica sincronizacao de ENTIDADE_001 (BLOQUEIO/ATIVO) e os 4 estados dos botoes."""
+    from crm_npd.sync.etl import sincronizar_status_entidades
+
+    conn = _criar_banco_teste()
+    conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO customers (id, codigo, nome, fantasia) VALUES (1, '00001', 'NORMAL', 'NORMAL')")
+    conn.execute("INSERT INTO customers (id, codigo, nome, fantasia) VALUES (2, '00002', 'SO_INATIVO', 'SO_INATIVO')")
+    conn.execute("INSERT INTO customers (id, codigo, nome, fantasia) VALUES (3, '00003', 'BLOQ_ATIVO', 'BLOQ_ATIVO')")
+    conn.execute("INSERT INTO customers (id, codigo, nome, fantasia) VALUES (4, '4', 'BLOQ_INATIVO', 'BLOQ_INATIVO')")
+
+    for cid in (1, 2, 3, 4):
+        conn.execute("""
+            INSERT INTO orders (pedido, data_emissao, cliente_id, vendor_id, valor, valor_item_ref, quantidade, preco_ref, produto_ref, situacao_pedido)
+            VALUES (?, '2026-04-01', ?, 1, 500.0, 500.0, 500, 1.0, 'SACOLA', 'Faturado')
+        """, (f"P{cid}", cid))
+    conn.commit()
+
+    atualizadas = sincronizar_status_entidades(
+        conn,
+        rows=[
+            {"CODCLI": "00001", "BLOQUEIO": "N", "ATIVO": "S"},
+            {"CODCLI": "00002", "BLOQUEIO": "N", "ATIVO": "N"},
+            {"CODCLI": "00003", "BLOQUEIO": "S", "ATIVO": "S"},
+            {"CODCLI": "00004", "BLOQUEIO": "S", "ATIVO": "N"},
+        ],
+    )
+    conn.commit()
+    assert atualizadas == 3  # 2, 3 e 4 mudam em relacao ao default (bloqueado=0, ativo_sisplan=1)
+
+    hoje = date(2026, 11, 1)
+
+    # 1) Padrao: mostrar_bloqueados=False, mostrar_inativos=True -> mostra NORMAL e SO_INATIVO; oculta ambos bloqueados
+    r_padrao = listar_clientes_para_atacar(conn, vendor_id=1, hoje=hoje)
+    assert {c["cliente_nome"] for c in r_padrao["tabela_6m"]} == {"NORMAL", "SO_INATIVO"}
+
+    # 2) Desmarcando Mostrar Inativos -> mostra apenas NORMAL
+    r_sem_inat = listar_clientes_para_atacar(conn, vendor_id=1, hoje=hoje, mostrar_bloqueados=False, mostrar_inativos=False)
+    assert {c["cliente_nome"] for c in r_sem_inat["tabela_6m"]} == {"NORMAL"}
+
+    # 3) Marcando Mostrar Bloqueados (com Inativos marcado) -> mostra todos os 4
+    r_todos = listar_clientes_para_atacar(conn, vendor_id=1, hoje=hoje, mostrar_bloqueados=True, mostrar_inativos=True)
+    assert {c["cliente_nome"] for c in r_todos["tabela_6m"]} == {"NORMAL", "SO_INATIVO", "BLOQ_ATIVO", "BLOQ_INATIVO"}
+
+    # 4) Marcando Mostrar Bloqueados e desmarcando Mostrar Inativos -> mostra apenas os ativos (NORMAL e BLOQ_ATIVO)
+    r_bloq_ativos = listar_clientes_para_atacar(conn, vendor_id=1, hoje=hoje, mostrar_bloqueados=True, mostrar_inativos=False)
+    assert {c["cliente_nome"] for c in r_bloq_ativos["tabela_6m"]} == {"NORMAL", "BLOQ_ATIVO"}

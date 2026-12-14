@@ -135,6 +135,8 @@ def _build_orders_query(conn: sqlite3.Connection) -> str:
     c_codigo = _col_or_null(c_cols, "c", "codigo", "''")
     c_cidade = _col_or_null(c_cols, "c", "cidade", "''")
     c_uf = _col_or_null(c_cols, "c", "uf", "''")
+    c_bloqueado = _col_or_null(c_cols, "c", "bloqueado", "0")
+    c_ativo = _col_or_null(c_cols, "c", "ativo_sisplan", "1")
 
     o_cli_nome = _col_or_null(o_cols, "o", "cliente_nome_ref", "''")
     o_cidade = _col_or_null(o_cols, "o", "cidade", "''")
@@ -202,6 +204,8 @@ def _build_orders_query(conn: sqlite3.Connection) -> str:
             COALESCE({c_codigo}, '') AS cliente_codigo,
             COALESCE(NULLIF(TRIM({c_cidade}), ''), NULLIF(TRIM({o_cidade}), ''), '') AS cidade,
             COALESCE(NULLIF(TRIM({c_uf}), ''), NULLIF(TRIM({o_uf}), ''), '') AS uf,
+            COALESCE({c_bloqueado}, 0) AS cliente_bloqueado,
+            COALESCE({c_ativo}, 1) AS cliente_ativo,
             COALESCE({v_nome}, '') AS vendor_nome,
             COALESCE({v_tipo}, '') AS vendor_tipo
         FROM orders o
@@ -397,6 +401,7 @@ EXCEL_HEADERS_ATACAR = [
     "UF",
     "Vendedor",
     "Equipe",
+    "Status cadastro",
     "Dias sem comprar",
     "Status recompra",
     "Ciclo (dias)",
@@ -417,6 +422,16 @@ EXCEL_HEADERS_ATACAR = [
 ]
 
 
+def _status_cadastro_label(bloqueado: bool, inativo: bool) -> str:
+    if bloqueado and inativo:
+        return "Bloqueado / Inativo"
+    if bloqueado:
+        return "Bloqueado"
+    if inativo:
+        return "Inativo"
+    return "Ativo"
+
+
 def linhas_excel_atacar_clientes(lista: list[dict[str, Any]]) -> list[list[Any]]:
     """Monta linhas horizontais por item da ultima compra para exportacao Excel."""
     rows: list[list[Any]] = []
@@ -432,6 +447,7 @@ def linhas_excel_atacar_clientes(lista: list[dict[str, Any]]) -> list[list[Any]]
         prog_str = f"Sim ({c['qtd_pedidos_mesmo_dia']} peds)" if c.get("pedido_programado") else "Não"
         equipe_map = {"INTERNO": "Interna", "EXTERNO": "Externa", "SITE": "Site"}
         equipe_lbl = equipe_map.get(str(c.get("vendor_equipe") or "").upper(), "Externa")
+        status_cad = _status_cadastro_label(bool(c.get("bloqueado")), bool(c.get("inativo")))
         itens = c.get("itens") or [
             {"grupo": "", "produto": "", "medida": "", "papel": "", "quantidade": 0.0, "valor_unitario": 0.0, "valor_total": 0.0}
         ]
@@ -443,6 +459,7 @@ def linhas_excel_atacar_clientes(lista: list[dict[str, Any]]) -> list[list[Any]]
                 c.get("uf") or "",
                 c.get("vendor_nome") or "",
                 equipe_lbl,
+                status_cad,
                 int(c.get("dias_sem_comprar") or 0),
                 c.get("recompra_label") or "",
                 int(c["intervalo_dias"]) if c.get("intervalo_dias") is not None else "",
@@ -472,6 +489,8 @@ def listar_clientes_para_atacar(
     q: str = "",
     status_filtro: str = "",
     filtros: Optional[dict[str, list[str]]] = None,
+    mostrar_bloqueados: bool = False,
+    mostrar_inativos: bool = True,
     exclude_site_when_all: bool = True,
     last_vendor_map: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
@@ -623,6 +642,14 @@ def listar_clientes_para_atacar(
         ]
         ultima_entrega_programada = max(entregas_validas) if len(numeros_pedidos) > 1 and entregas_validas else None
 
+        cliente_bloqueado = all(int(x.get("cliente_bloqueado") or 0) == 1 for x in linhas_ultima)
+        cliente_inativo = all(int(x.get("cliente_ativo") if x.get("cliente_ativo") is not None else 1) == 0 for x in linhas_ultima)
+
+        if cliente_bloqueado and not mostrar_bloqueados:
+            continue
+        if cliente_inativo and not mostrar_inativos:
+            continue
+
         meta = meta_por_ik[ik]
         registro = {
             "identity_key": ik,
@@ -634,6 +661,8 @@ def listar_clientes_para_atacar(
             "vendor_id": meta["vendor_id"],
             "vendor_nome": meta["vendor_nome"],
             "vendor_equipe": meta["vendor_equipe"],
+            "bloqueado": cliente_bloqueado,
+            "inativo": cliente_inativo,
             "ultima_data": ultima_data,
             "penultima_data": penultima_data,
             "dias_sem_comprar": dias_sem_comprar,

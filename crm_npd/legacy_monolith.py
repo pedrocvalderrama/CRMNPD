@@ -16180,6 +16180,9 @@ def _atacar_clientes_carregar(user):
     q = (request.args.get("q") or "").strip()
     status_filtro = (request.args.get("status") or "").strip().lower()
     vendor_param = (request.args.get("vendor_id") or "").strip()
+    mostrar_bloqueados = (request.args.get("bloqueados") or "").strip().lower() in ("1", "true", "sim", "s")
+    inativos_raw = (request.args.get("inativos") or "").strip().lower()
+    mostrar_inativos = inativos_raw not in ("0", "false", "nao", "não", "n")
     filtros = _atacar_clientes_filtros_request()
 
     with conectar() as conn:
@@ -16204,6 +16207,8 @@ def _atacar_clientes_carregar(user):
             q=q,
             status_filtro=status_filtro,
             filtros=filtros,
+            mostrar_bloqueados=mostrar_bloqueados,
+            mostrar_inativos=mostrar_inativos,
             exclude_site_when_all=(target_vendor_id is None),
             last_vendor_map=last_vendor_map,
         )
@@ -16214,6 +16219,8 @@ def _atacar_clientes_carregar(user):
         "q": q,
         "status_filtro": status_filtro,
         "vendor_param": vendor_param,
+        "mostrar_bloqueados": mostrar_bloqueados,
+        "mostrar_inativos": mostrar_inativos,
         "filtros": filtros,
         "filtros_ativos": filtros_ativos,
         "escopo_label": escopo_label,
@@ -16260,6 +16267,8 @@ def atacar_clientes_exportar_excel():
         ("Relatório", "Atacar Clientes"),
         ("Carteira", ctx["escopo_label"]),
         ("Filtros", filtros_label),
+        ("Inclui bloqueados", "Sim" if ctx["mostrar_bloqueados"] else "Não"),
+        ("Inclui inativos", "Sim" if ctx["mostrar_inativos"] else "Não"),
         ("Clientes 6 a 12 meses", resumo["total_6m"]),
         ("No ponto (6 a 12m)", resumo["atingidos_6m"]),
         ("Clientes 12+ meses", resumo["total_12m"]),
@@ -16302,9 +16311,15 @@ def atacar_clientes():
     is_manager = ctx["is_manager"]
     q = ctx["q"]
     status_filtro = ctx["status_filtro"]
+    mostrar_bloqueados = ctx["mostrar_bloqueados"]
+    mostrar_inativos = ctx["mostrar_inativos"]
     filtros = ctx["filtros"]
     filtros_ativos = ctx["filtros_ativos"]
     dados = ctx["dados"]
+
+    faixa = (request.args.get("faixa") or "6m").strip().lower()
+    if faixa not in ("6m", "12m"):
+        faixa = "6m"
 
     ver_todos_6m = (request.args.get("todos_6m") or "").strip() in ("1", "true", "sim", "s")
     ver_todos_12m = (request.args.get("todos_12m") or "").strip() in ("1", "true", "sim", "s")
@@ -16337,8 +16352,33 @@ def atacar_clientes():
         "atacar_clientes_exportar_excel", **request.args.to_dict(flat=False)
     )
 
+    def _url_faixa(nova_faixa: str) -> str:
+        params = request.args.to_dict(flat=False)
+        params["faixa"] = [nova_faixa]
+        params.pop("todos_6m", None)
+        params.pop("todos_12m", None)
+        return url_for("atacar_clientes", **params)
+
+    url_faixa_6m = _url_faixa("6m")
+    url_faixa_12m = _url_faixa("12m")
+
+    def _url_toggle(chave: str, valor: Optional[str]) -> str:
+        params = request.args.to_dict(flat=False)
+        params["faixa"] = [faixa]
+        params.pop("todos_6m", None)
+        params.pop("todos_12m", None)
+        if valor is None:
+            params.pop(chave, None)
+        else:
+            params[chave] = [valor]
+        return url_for("atacar_clientes", **params)
+
+    toggle_bloqueados_url = _url_toggle("bloqueados", None if mostrar_bloqueados else "1")
+    toggle_inativos_url = _url_toggle("inativos", "0" if mostrar_inativos else None)
+
     def _url_ver_todos(chave_flag: str, ancora: str) -> str:
         params = request.args.to_dict(flat=False)
+        params["faixa"] = [faixa]
         params[chave_flag] = ["1"]
         return url_for("atacar_clientes", **params) + f"#{ancora}"
 
@@ -16384,8 +16424,15 @@ def atacar_clientes():
       .atk-more-btn{align-self:flex-start;border:0;background:transparent;color:#2563eb;font-size:12px;font-weight:600;padding:2px 0;cursor:pointer}
       .atk-more-btn:hover{text-decoration:underline}
       .atk-empty{padding:36px 20px;text-align:center;color:#64748b}
-      .atk-jump{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:12.5px;font-weight:700;text-decoration:none;border:1px solid #dbe4f0;background:#fff;color:#334155}
-      .atk-jump:hover{background:#f1f5f9;color:#0f172a}
+      .atk-toggle{display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:999px;background:#e9f0f8;border:1px solid #d5e0ee}
+      .atk-toggle a{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:999px;font-size:12.5px;font-weight:700;text-decoration:none;color:#475569;transition:.15s ease}
+      .atk-toggle a:hover{color:#0f172a;background:rgba(255,255,255,.6)}
+      .atk-toggle a.active-6m{background:#2563eb;color:#fff;box-shadow:0 4px 12px rgba(37,99,235,.28)}
+      .atk-toggle a.active-12m{background:#dc2626;color:#fff;box-shadow:0 4px 12px rgba(220,38,38,.28)}
+      .atk-kpi--clickable{text-decoration:none;display:block;transition:.15s ease}
+      .atk-kpi--clickable:hover{transform:translateY(-1px);border-color:#93c5fd}
+      .atk-kpi--active-6m{border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.14)}
+      .atk-kpi--active-12m{border-color:#dc2626;box-shadow:0 0 0 2px rgba(220,38,38,.14)}
     </style>
 
     <div class="d-flex justify-content-between align-items-start flex-wrap gap-3 mb-3">
@@ -16396,25 +16443,37 @@ def atacar_clientes():
         </div>
       </div>
       <div class="d-flex align-items-center gap-2 flex-wrap">
+        <a class="btn btn-sm {{ 'btn-danger fw-bold text-white' if mostrar_bloqueados else 'btn-outline-secondary' }}" href="{{ toggle_bloqueados_url }}">
+          <i class="bi {{ 'bi-check-square-fill' if mostrar_bloqueados else 'bi-square' }} me-1"></i>Mostrar Bloqueados
+        </a>
+        <a class="btn btn-sm {{ 'fw-bold text-white' if mostrar_inativos else 'btn-outline-secondary' }}" {% if mostrar_inativos %}style="background:#475569;border-color:#475569"{% endif %} href="{{ toggle_inativos_url }}">
+          <i class="bi {{ 'bi-check-square-fill' if mostrar_inativos else 'bi-square' }} me-1"></i>Mostrar Inativos
+        </a>
         <a class="btn btn-sm btn-success fw-bold" href="{{ export_excel_url }}">
           <i class="bi bi-file-earmark-excel me-1"></i>Exportar Excel
         </a>
-        <a href="#tabela-6m" class="atk-jump"><i class="bi bi-clock-history text-primary"></i> 6 meses ({{ resumo.total_6m }})</a>
-        <a href="#tabela-12m" class="atk-jump"><i class="bi bi-exclamation-circle text-danger"></i> 12+ meses ({{ resumo.total_12m }})</a>
+        <nav class="atk-toggle" aria-label="Alternar faixa de tempo sem comprar">
+          <a href="{{ url_faixa_6m }}" class="{{ 'active-6m' if faixa == '6m' else '' }}">
+            <i class="bi bi-clock-history"></i> 6 meses ({{ resumo.total_6m }})
+          </a>
+          <a href="{{ url_faixa_12m }}" class="{{ 'active-12m' if faixa == '12m' else '' }}">
+            <i class="bi bi-exclamation-circle"></i> 12+ meses ({{ resumo.total_12m }})
+          </a>
+        </nav>
       </div>
     </div>
 
     <div class="atk-kpi-grid">
-      <div class="atk-kpi">
+      <a href="{{ url_faixa_6m }}" class="atk-kpi atk-kpi--clickable {{ 'atk-kpi--active-6m' if faixa == '6m' else '' }}">
         <div class="atk-kpi-label">Sem comprar há 6 meses</div>
         <div class="atk-kpi-val">{{ resumo.total_6m }}</div>
         <div class="atk-kpi-sub">{{ resumo.atingidos_6m }} já no ponto de recompra</div>
-      </div>
-      <div class="atk-kpi">
+      </a>
+      <a href="{{ url_faixa_12m }}" class="atk-kpi atk-kpi--clickable {{ 'atk-kpi--active-12m' if faixa == '12m' else '' }}">
         <div class="atk-kpi-label">Sem comprar há 12+ meses</div>
         <div class="atk-kpi-val">{{ resumo.total_12m }}</div>
         <div class="atk-kpi-sub">{{ resumo.atingidos_12m }} já no ponto de recompra</div>
-      </div>
+      </a>
       <div class="atk-kpi">
         <div class="atk-kpi-label">No ponto de recompra</div>
         <div class="atk-kpi-val text-danger">{{ resumo.total_atingidos }}</div>
@@ -16428,6 +16487,13 @@ def atacar_clientes():
     </div>
 
     <form method="get" class="mb-4" id="atacarClientesFiltro">
+      <input type="hidden" name="faixa" value="{{ faixa }}">
+      {% if mostrar_bloqueados %}
+      <input type="hidden" name="bloqueados" value="1">
+      {% endif %}
+      {% if not mostrar_inativos %}
+      <input type="hidden" name="inativos" value="0">
+      {% endif %}
       <div class="cardx p-3 mb-3">
         <div class="row g-2 align-items-end">
           <div class="col-12 col-md-6">
@@ -16446,7 +16512,7 @@ def atacar_clientes():
           </div>
           <div class="col-12 col-md-3 d-flex gap-2">
             <button type="submit" class="btn btn-primary w-100"><i class="bi bi-check2 me-1"></i>Aplicar</button>
-            <a href="{{ url_for('atacar_clientes') }}" class="btn btn-light border" title="Limpar filtros"><i class="bi bi-x-lg"></i></a>
+            <a href="{{ url_for('atacar_clientes', faixa=faixa, bloqueados='1' if mostrar_bloqueados else None, inativos='0' if not mostrar_inativos else None) }}" class="btn btn-light border" title="Limpar filtros"><i class="bi bi-x-lg"></i></a>
           </div>
         </div>
       </div>
@@ -16497,7 +16563,7 @@ def atacar_clientes():
               {% endfor %}
               <div class="col-12 col-md-6 col-xl-3 d-flex align-items-end gap-2">
                 <button type="submit" class="btn btn-primary flex-grow-1"><i class="bi bi-check2 me-1"></i>Aplicar</button>
-                <a class="btn btn-light border" href="{{ url_for('atacar_clientes', q=q or None, status=status_filtro or None) }}" title="Limpar filtros adicionais"><i class="bi bi-x-lg"></i></a>
+                <a class="btn btn-light border" href="{{ url_for('atacar_clientes', faixa=faixa, q=q or None, status=status_filtro or None, bloqueados='1' if mostrar_bloqueados else None, inativos='0' if not mostrar_inativos else None) }}" title="Limpar filtros adicionais"><i class="bi bi-x-lg"></i></a>
               </div>
             </div>
           </div>
@@ -16544,6 +16610,16 @@ def atacar_clientes():
             <tr>
               <td>
                 <a class="atk-cli-name" href="{{ url_for('cliente_360', cliente_id=c.cliente_id) }}">{{ c.cliente_nome }}</a>
+                {% if c.bloqueado or c.inativo %}
+                <div class="d-flex flex-wrap gap-1 mt-1">
+                  {% if c.bloqueado %}
+                  <span class="badge rounded-pill text-bg-danger" style="font-size:10.5px">Bloqueado</span>
+                  {% endif %}
+                  {% if c.inativo %}
+                  <span class="badge rounded-pill text-bg-secondary" style="font-size:10.5px">Inativo</span>
+                  {% endif %}
+                </div>
+                {% endif %}
                 <div class="atk-meta">
                   {% if c.cliente_codigo %}Cód. {{ c.cliente_codigo }}{% endif %}
                   {% if c.cidade or c.uf %}
@@ -16658,26 +16734,35 @@ def atacar_clientes():
     </section>
     {% endmacro %}
 
-    {{ render_tabela_atacar(
-        'tabela-6m',
-        'Clientes sem comprar há 6 meses',
-        'Última compra entre 6 e 12 meses atrás (180 a 364 dias) · prioridade para quem já atingiu o ciclo de recompra.',
-        tabela_6m,
-        resumo.total_6m,
-        url_todos_6m,
-        ''
-    ) }}
-
-    {{ render_tabela_atacar(
-        'tabela-12m',
-        'Clientes sem comprar há 12 meses',
-        'Última compra há 12 meses ou mais (365+ dias) · prioridade para quem já atingiu o ciclo de recompra.',
-        tabela_12m,
-        resumo.total_12m,
-        url_todos_12m,
-        'atk-count--12m'
-    ) }}
+    {% if faixa == '12m' %}
+      {{ render_tabela_atacar(
+          'tabela-12m',
+          'Clientes sem comprar há 12 meses',
+          'Última compra há 12 meses ou mais (365+ dias) · prioridade para quem já atingiu o ciclo de recompra.',
+          tabela_12m,
+          resumo.total_12m,
+          url_todos_12m,
+          'atk-count--12m'
+      ) }}
+    {% else %}
+      {{ render_tabela_atacar(
+          'tabela-6m',
+          'Clientes sem comprar há 6 meses',
+          'Última compra entre 6 e 12 meses atrás (180 a 364 dias) · prioridade para quem já atingiu o ciclo de recompra.',
+          tabela_6m,
+          resumo.total_6m,
+          url_todos_6m,
+          ''
+      ) }}
+    {% endif %}
         """,
+        faixa=faixa,
+        url_faixa_6m=url_faixa_6m,
+        url_faixa_12m=url_faixa_12m,
+        mostrar_bloqueados=mostrar_bloqueados,
+        mostrar_inativos=mostrar_inativos,
+        toggle_bloqueados_url=toggle_bloqueados_url,
+        toggle_inativos_url=toggle_inativos_url,
         tabela_6m=tabela_6m,
         tabela_12m=tabela_12m,
         resumo=resumo,

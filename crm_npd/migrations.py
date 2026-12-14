@@ -74,6 +74,9 @@ def apply_safe_migrations(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "vendors", "inativado_motivo TEXT")
     ensure_column(conn, "vendors", "reativado_em TEXT")
 
+    ensure_column(conn, "customers", "bloqueado INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "customers", "ativo_sisplan INTEGER NOT NULL DEFAULT 1")
+
     _safe_index(conn, "CREATE INDEX IF NOT EXISTS idx_tasks_vendor_status ON tasks(vendor_id, status)")
     _safe_index(conn, "CREATE INDEX IF NOT EXISTS idx_tasks_cliente_id ON tasks(cliente_id)")
     _safe_index(conn, "CREATE INDEX IF NOT EXISTS idx_tasks_identity_key ON tasks(identity_key)")
@@ -435,5 +438,10 @@ def aplicar_migracoes(conn: sqlite3.Connection) -> list[int]:
         apply_safe_migrations(conn)
         _carimbar(conn, 7, "adicionar_coluna_frete_invoices")
         aplicadas.append(7)
+        conn.commit()
+    if not _aplicada(conn, 8):
+        apply_safe_migrations(conn)
+        _carimbar(conn, 8, "adicionar_status_entidade_customers")
+        aplicadas.append(8)
         conn.commit()
     return aplicadas

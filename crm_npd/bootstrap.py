@@ -86,7 +86,7 @@ def _primeira_carga_fdb(legacy, conn) -> None:
     """
     from crm_npd.repositories.firebird.conexao import descricao_conexao, disponivel
     from crm_npd.sync.cdc import deve_recarregar_na_subida
-    from crm_npd.sync.etl import sincronizar_crm
+    from crm_npd.sync.etl import sincronizar_crm, sincronizar_status_entidades
     from crm_npd.sync.fonte import usando_firebird
 
     if not usando_firebird():
@@ -108,6 +108,12 @@ def _primeira_carga_fdb(legacy, conn) -> None:
         modo=modo,
     ):
         logger.info("carga FDB em dia (%s); ouvinte assume o restante", synced or "sem data")
+        if not (legacy.get_setting(conn, "sisplan_entidades_status_synced_at", "") or "").strip():
+            try:
+                sincronizar_status_entidades(conn)
+                conn.commit()
+            except Exception:
+                logger.exception("sync.status_entidades na subida falhou")
         return
     logger.info(
         "carga completa do Sisplan antes do ouvinte (origem=%s synced=%s alvo=%s)",
